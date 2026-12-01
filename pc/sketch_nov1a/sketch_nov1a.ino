@@ -11,10 +11,21 @@ const int TURN_CW = 180;
 const int TURN_CCW = 0;
 
 const int OPEN_ANGLE = 180;
-const int CLOSE_ANGLE = 142; //135
+const int LEFT_CLOSE_ANGLE = 128;
+const int RIGHT_CLOSE_ANGLE = 129;
 
-int leftAngle[2]  = {CENTER, OPEN_ANGLE};
-int rightAngle[2] = {CENTER, OPEN_ANGLE};
+// Правый сервопривод поворота
+const int RIGHT_CCW = 16;
+const int RIGHT_CENTER = 80;
+const int RIGHT_CW = 145;
+
+// Левый сервопривод поворота
+const int LEFT_CCW = 18;
+const int LEFT_CENTER = 82;
+const int LEFT_CW = 145;
+
+int leftAngle[2]  = {LEFT_CENTER, OPEN_ANGLE};
+int rightAngle[2] = {RIGHT_CENTER, OPEN_ANGLE};
 
 void setup() {
   Serial.begin(115200);
@@ -58,8 +69,8 @@ void loop() {
       setLeft(0, CENTER);
       setRight(0, CENTER);
       delay(150);
-      setLeft(1, CLOSE_ANGLE);
-      setRight(1, CLOSE_ANGLE);
+      setLeft(1, LEFT_CLOSE_ANGLE);
+      setRight(1, RIGHT_CLOSE_ANGLE);
       delay(700);
       Serial.println("Клешни закрыты.");
       return;
@@ -83,8 +94,8 @@ void loop() {
           reverse = true;
           i++;
         } else if (algorithm[i + 1] == '2') {
-            repetitions = 2;
-            i++;
+          repetitions = 2;
+          i++;
         }
       }
 
@@ -112,13 +123,25 @@ void loop() {
 }
 
 void setLeft(int number, int angle) {
-  int minAngle = (number == 0) ? 0 : CLOSE_ANGLE;
+  if (number == 0) {
+    if (angle == CENTER) angle = LEFT_CENTER;
+    else if (angle == TURN_CW) angle = LEFT_CW;
+    else if (angle == TURN_CCW) angle = LEFT_CCW;
+  }
+
+  int minAngle = (number == 0) ? 0 : LEFT_CLOSE_ANGLE;
   leftAngle[number] = constrain(angle, minAngle, 180);
   leftServo[number].write(leftAngle[number]);
 }
 
 void setRight(int number, int angle) {
-  int minAngle = (number == 0) ? 0 : CLOSE_ANGLE;
+  if (number == 0) {
+    if (angle == CENTER) angle = RIGHT_CENTER;
+    else if (angle == TURN_CW) angle = RIGHT_CW;
+    else if (angle == TURN_CCW) angle = RIGHT_CCW;
+  }
+
+  int minAngle = (number == 0) ? 0 : RIGHT_CLOSE_ANGLE;
   rightAngle[number] = constrain(angle, minAngle, 180);
   rightServo[number].write(rightAngle[number]);
 }
@@ -136,13 +159,13 @@ void turn_CW_or_CCW_Left(bool CW) {
 
   setLeft(0, angle);
   delay(700);
-  setRight(1, CLOSE_ANGLE);
+  setRight(1, RIGHT_CLOSE_ANGLE);
   delay(700);
   setLeft(1, OPEN_ANGLE);
   delay(700);
   setLeft(0, CENTER);
   delay(700);
-  setLeft(1, CLOSE_ANGLE);
+  setLeft(1, LEFT_CLOSE_ANGLE);
   delay(700);
 }
 
@@ -159,13 +182,13 @@ void turn_CW_or_CCW_Right(bool CW) {
 
   setRight(0, angle);
   delay(700);
-  setLeft(1, CLOSE_ANGLE);
+  setLeft(1, LEFT_CLOSE_ANGLE);
   delay(700);
   setRight(1, OPEN_ANGLE);
   delay(700);
   setRight(0, CENTER);
   delay(700);
-  setRight(1, CLOSE_ANGLE);
+  setRight(1, RIGHT_CLOSE_ANGLE);
   delay(700);
 }
 
@@ -190,14 +213,14 @@ void turn_and_return_Left(int turnAngle) {
 void turnLeft(bool reverse) {
   int turnAngle = reverse ? TURN_CCW : TURN_CW;
   turn_and_return_Left(turnAngle);
-  setLeft(1, CLOSE_ANGLE);
+  setLeft(1, LEFT_CLOSE_ANGLE);
   delay(700);
 }
 
 void turnDown(bool reverse) {
   int turnAngle = reverse ? TURN_CCW : TURN_CW;
   turn_and_return_Right(turnAngle);
-  setRight(1, CLOSE_ANGLE);
+  setRight(1, RIGHT_CLOSE_ANGLE);
   delay(700);
 }
 
