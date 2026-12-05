@@ -1,30 +1,34 @@
+from collections import Counter
 import kociemba
 
-color_to_face = {
-    "W": "U",
-    "Y": "D",
-    "R": "R",
-    "O": "L",
-    "G": "F",
-    "B": "B"
-}
+FACE_ORDER = "URFDLB"
+FACE_COLORS = dict(zip(FACE_ORDER, "WRGYOB"))
+COLOR_TO_FACE = {color: face for face, color in FACE_COLORS.items()}
+SOLVED = "".join(face * 9 for face in FACE_ORDER)
 
 def cube_to_string(cube):
-    order = ["U", "R", "F", "D", "L", "B"]
-    result = ""
+    facelets = []
 
-    for face in order:
-        for row in cube[face]:
+    for face in FACE_ORDER:
+        rows = cube[face]
+        if len(rows) != 3 or any(len(row) != 3 for row in rows):
+            raise ValueError(f"Грань {face} должна содержать 3 × 3 клетки.")
+        if rows[1][1] != FACE_COLORS[face]:
+            raise ValueError(f"Центр грани {face} должен быть {FACE_COLORS[face]}.")
+
+        for row in rows:
             for color in row:
-                result += color_to_face[color]
+                if color not in COLOR_TO_FACE:
+                    raise ValueError(f"На грани {face} есть нераспознанный цвет.")
+                facelets.append(COLOR_TO_FACE[color])
 
-    return result
+    if Counter(facelets) != {face: 9 for face in FACE_ORDER}:
+        raise ValueError("Должно быть ровно по девять клеток каждого цвета.")
+
+    return "".join(facelets)
 
 def solve_cube(cube):
-    try:
-        cube_string = cube_to_string(cube)
-        solution = kociemba.solve(cube_string)
-        return solution
-
-    except Exception as e:
-        return f"Ошибка: {str(e)}"
+    facelets = cube_to_string(cube)
+    if facelets == SOLVED:
+        return ""
+    return kociemba.solve(facelets)

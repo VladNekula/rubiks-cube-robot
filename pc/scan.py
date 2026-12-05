@@ -1,95 +1,177 @@
+from collections import Counter
+from queue import Empty, Queue
+from threading import Lock
+from time import monotonic
+
 import cv2
 import numpy as np
+from PyQt5.QtCore import QThread, pyqtSignal
+from PyQt5.QtGui import QImage
 
-def detect_color(h, s, v): #оттенок, насыщенность, яркость
 
+CAMERA_INDEX = 1
+CELL_SIZE_PX = 80
+GRID_OFFSET_X = 0
+GRID_OFFSET_Y = 0
+CAMERA_ROLL_DEGREES = 0
+# Число поворотов на 90° против часовой стрелки от кадра камеры.
+FACE_ROTATION_CCW = dict.fromkeys("ULBRFD", 0)
+WARMUP_FRAMES = 8
+SAMPLE_FRAMES = 7
+PREVIEW_INTERVAL = 0.04
+
+
+def detect_color(h, s, v):
     if v < 50:
-        return "B"
-
-    if s < 50 and v > 150:
-        return "W"
-
-    if 0 <= h < 10 or h > 170:
+        return "?"
+    if s < 50:
+        return "W" if v > 150 else "?"
+    if h < 10 or h >= 170:
         return "R"
-
-    if 10 <= h < 25:
+    if h < 25:
         return "O"
-
-    if 25 <= h < 40:
+    if h < 40:
         return "Y"
-
-    if 40 <= h < 85:
+    if h < 85:
         return "G"
-
-    if 85 <= h < 140:
+    if h < 140:
         return "B"
-
     return "?"
 
-def scan_face(cam_index=0, face_name="U"):
-    cap = cv2.VideoCapture(cam_index)
-    print(f"Покажите сторону {face_name}")
 
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+def prepare_frame(frame):
+    if not CAMERA_ROLL_DEGREES:
+        return frame
 
-        frame = cv2.flip(frame, 1)
-        h, w, _ = frame.shape
-        size = 80
+    height, width = frame.shape[:2]
+    matrix = cv2.getRotationMatrix2D(
+        (width / 2, height / 2), CAMERA_ROLL_DEGREES, 1
+    )
+    return cv2.warpAffine(frame, matrix, (width, height))
 
-        start_x = w // 2 - size
-        start_y = h // 2 - size
 
-        colors = []
+def grid_boxes(frame):
+    height, width = frame.shape[:2]
+    size = CELL_SIZE_PX
+    x0 = (width - 3 * size) // 2 + GRID_OFFSET_X
+    y0 = (height - 3 * size) // 2 + GRID_OFFSET_Y
+    return [(x0 + col * size, y0 + row * size, size)
+            for row in range(3) for col in range(3)]
 
-        for i in range(3):
-            row = []
-            for j in range(3):
-                x = start_x + j * size
-                y = start_y + i * size
-                roi = frame[y:y+size, x:x+size]
-                hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-                avg = hsv.mean(axis=(0, 1))
-                color = detect_color(avg[0], avg[1], avg[2])
-                row.append(color)
-                cv2.rectangle(frame, (x, y), (x+size, y+size), (255, 255, 255), 2)
-                cv2.putText(frame, color, (x+10, y+50),
-                            cv2.FONT_HERSHEY_SIMPLEX, 1, (0,0,0), 2)
 
-            colors.append(row)
+def sample_face(frame):
+    height, width = frame.shape[:2]
+    boxes = grid_boxes(frame)
+    x0, y0, size = boxes[0]
+    if x0 < 0 or y0 < 0 or x0 + 3 * size > width or y0 + 3 * size > height:
+        raise ValueError("Сетка камеры выходит за границы кадра.")
 
-        cv2.putText(frame, f"FACE: {face_name}",
-                    (30, 50), cv2.FONT_HERSHEY_SIMPLEX,
-                    1.5, (0, 255, 0), 3)
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    margin = size // 4
+    cells = []
 
-        cv2.imshow("Scanner", frame)
+    for x, y, size in boxes:
+        roi = hsv[y + margin:y + size - margin, x + margin:x + size - margin]
+        colors = Counter(
+            detect_color(h, s, v) for h, s, v in roi[::4, ::4].reshape(-1, 3)
+        )
+        color, count = colors.most_common(1)[0]
+        cells.append(color if count * 2 > sum(colors.values()) else "?")
 
-        key = cv2.waitKey(1)
+    return cells
 
-        if key == 32:
-            cap.release()
-            cv2.destroyAllWindows()
-            return colors
 
-        if key == 27:
-            break
+class CameraWorker(QThread):
+    ready = pyqtSignal()
+    face_read = pyqtSignal(int, str, object)
+    failed = pyqtSignal(str)
 
-    cap.release()
-    cv2.destroyAllWindows()
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.requests = Queue()
+        self.preview_lock = Lock()
+        self.latest_preview = None
+        self.last_preview_at = 0.0
 
-    return None
+    def capture(self, scan_id, face):
+        self.requests.put((scan_id, face))
 
-def scan_cube():
-    faces = ["U", "R", "F", "D", "L", "B"]
-    cube = {}
+    def take_preview(self):
+        with self.preview_lock:
+            preview = self.latest_preview
+            self.latest_preview = None
+        return preview
 
-    for i, face in enumerate(faces):
-        result = scan_face(1, face)
-        if result is None:
-            print("Скан отменён")
-            return None
-        cube[face] = result
-        print(f"{face} считан")
-    return cube
+    def update_preview(self, frame):
+        now = monotonic()
+        if now - self.last_preview_at < PREVIEW_INTERVAL:
+            return
+        self.last_preview_at = now
+
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        for x, y, size in grid_boxes(frame):
+            cv2.rectangle(rgb, (x, y), (x + size, y + size), (255, 255, 255), 2)
+
+        height, width = rgb.shape[:2]
+        image = QImage(rgb.data, width, height, rgb.strides[0], QImage.Format_RGB888)
+        with self.preview_lock:
+            self.latest_preview = image.copy()
+
+    def run(self):
+        camera = None
+        try:
+            camera = cv2.VideoCapture(CAMERA_INDEX)
+            if not camera.isOpened():
+                raise RuntimeError(f"Камера {CAMERA_INDEX} не открылась.")
+
+            for _ in range(WARMUP_FRAMES):
+                if self.isInterruptionRequested():
+                    return
+                self.update_preview(prepare_frame(self.read_frame(camera)))
+
+            self.ready.emit()
+            while not self.isInterruptionRequested():
+                try:
+                    scan_id, face = self.requests.get_nowait()
+                except Empty:
+                    self.update_preview(prepare_frame(self.read_frame(camera)))
+                    continue
+
+                self.read_face(camera, scan_id, face)
+
+        except (RuntimeError, ValueError, cv2.error) as error:
+            if not self.isInterruptionRequested():
+                self.failed.emit(str(error))
+        finally:
+            if camera is not None:
+                camera.release()
+
+    @staticmethod
+    def read_frame(camera):
+        ok, frame = camera.read()
+        if not ok or frame is None:
+            raise RuntimeError("Камера перестала отдавать кадры.")
+        return frame
+
+    def read_face(self, camera, scan_id, face):
+        votes = [Counter() for _ in range(9)]
+
+        for _ in range(SAMPLE_FRAMES):
+            if self.isInterruptionRequested():
+                return
+            frame = prepare_frame(self.read_frame(camera))
+            self.update_preview(frame)
+            colors = sample_face(frame)
+            for cell, color in zip(votes, colors):
+                cell[color] += 1
+
+        result = []
+        for cell in votes:
+            color, count = cell.most_common(1)[0]
+            if count * 2 <= SAMPLE_FRAMES:
+                color = "?"
+            result.append(color)
+
+        rows = np.array(result).reshape(3, 3)
+        rows = np.rot90(rows, FACE_ROTATION_CCW[face]).tolist()
+        self.face_read.emit(scan_id, face, rows)
