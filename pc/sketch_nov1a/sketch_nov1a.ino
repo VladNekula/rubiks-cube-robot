@@ -17,14 +17,14 @@ struct Arm {
   bool centered;
 };
 
-Arm leftArm = {Servo(), Servo(), 22, 18, 14, 77, 142, 127, false, false};
+Arm leftArm = {Servo(), Servo(), 22, 18, 13, 77, 142, 126, false, false};
 Arm rightArm = {Servo(), Servo(), 15, 17, 14, 79, 144, 128, false, false};
 
 void attachArm(Arm& arm);
 void setGrip(Arm& arm, bool close);
-void setRotation(Arm& arm, int angle);
-void turnLayer(Arm& active, bool clockwise, int turns);
-void rotateCube(Arm& active, Arm& other, bool clockwise);
+bool setRotation(Arm& arm, int angle);
+bool turnLayer(Arm& active, bool clockwise);
+bool rotateCube(Arm& active, Arm& other, bool clockwise);
 void recenterClaw(Arm& active, Arm& other);
 
 struct ScanStep {
@@ -52,6 +52,20 @@ int scanIndex = 0;
 bool scanning = false;
 bool stopRequested = false;
 bool centeringAfterStop = false;
+bool abortRequested = false;
+bool shutdownRequested = false;
+
+struct MotionStep {
+  char arm;
+  bool clockwise;
+  bool wholeCube;
+};
+
+MotionStep motion[6];  // До двух установочных, двух рабочих и двух обратных поворотов.
+int motionCount = 0;
+int motionIndex = 0;
+const char* motionReply = nullptr;
+char scanFace = '\0';
 String input;
 bool lineTooLong = false;
 
@@ -83,7 +97,13 @@ String readLine() {
 void waitForSettling(unsigned long duration, bool interruptible) {
   const unsigned long start = millis();
   for (;;) {
-    if (readLine() == "STOP" && !centeringAfterStop) {
+    const String command = readLine();
+    if (command == "SHUTDOWN") {
+      shutdownRequested = true;
+    } else if (command == "ABORT") {
+      abortRequested = true;
+    }
+    if (!centeringAfterStop && (command == "STOP" || abortRequested || shutdownRequested)) {
       stopRequested = true;
     }
     if (millis() - start >= duration || (interruptible && stopRequested)) {
@@ -107,14 +127,15 @@ void setGrip(Arm& arm, bool close) {
   waitForSettling(SERVO_SETTLE_MS, false);
 }
 
-void setRotation(Arm& arm, int angle) {
+bool setRotation(Arm& arm, int angle) {
   if (stopRequested) {
-    return;
+    return false;
   }
   arm.rotate.write(angle);
   arm.centered = angle == arm.center;
   // Перед перехватом привод должен дойти до заданного положения.
   waitForSettling(SERVO_SETTLE_MS, false);
+  return true;
 }
 
 void centerArms() {
@@ -132,66 +153,72 @@ bool bothClawsClosed() {
   return leftArm.closed && rightArm.closed;
 }
 
-void turnLayer(Arm& active, bool clockwise, int turns) {
-  for (int i = 0; i < turns && !stopRequested; ++i) {
-    setRotation(active, clockwise ? active.cw : active.ccw);
-    setGrip(active, false);
-    setRotation(active, active.center);
-    setGrip(active, true);
-  }
+bool turnLayer(Arm& active, bool clockwise) {
+  const bool turned = setRotation(active, clockwise ? active.cw : active.ccw);
+  setGrip(active, false);
+  setRotation(active, active.center);
+  setGrip(active, true);
+  return turned;
 }
 
-void rotateCube(Arm& active, Arm& other, bool clockwise) {
-  // При перевороте всего кубика вторая клешня освобождает его в обе стороны.
+bool rotateCube(Arm& active, Arm& other, bool clockwise) {
   setGrip(other, false);
-  setRotation(active, clockwise ? active.cw : active.ccw);
+  const bool turned = setRotation(active, clockwise ? active.cw : active.ccw);
   setGrip(other, true);
   setGrip(active, false);
   setRotation(active, active.center);
   setGrip(active, true);
+  return turned;
 }
 
-void rotateByArm(char arm, bool clockwise) {
-  if (arm == 'L') {
-    rotateCube(leftArm, rightArm, clockwise);
+void addMotion(char arm, bool clockwise, bool wholeCube, int count) {
+  for (int i = 0; i < count; ++i) {
+    motion[motionCount++] = {arm, clockwise, wholeCube};
+  }
+}
+
+void runMotion() {
+  while (motionIndex < motionCount && !stopRequested) {
+    const MotionStep& step = motion[motionIndex];
+    Arm& active = step.arm == 'L' ? leftArm : rightArm;
+    Arm& other = step.arm == 'L' ? rightArm : leftArm;
+    const bool turned = step.wholeCube ? rotateCube(active, other, step.clockwise)
+                                       : turnLayer(active, step.clockwise);
+    if (turned) {
+      ++motionIndex;
+    }
+  }
+
+  if (stopRequested) {
+    return;
+  }
+  if (scanFace != '\0' && scanFace != '-') {
+    waitForSettling(CAMERA_SETTLE_MS, true);
+    if (stopRequested) {
+      return;
+    }
+  }
+
+  Serial.print("OK ");
+  if (scanFace == '\0') {
+    Serial.println(motionReply);
   } else {
-    rotateCube(rightArm, leftArm, clockwise);
+    ++scanIndex;
+    if (scanIndex == SCAN_STEP_COUNT) {
+      scanning = false;
+      scanIndex = 0;
+    }
+    Serial.print("SCAN_NEXT ");
+    Serial.println(scanFace);
   }
+  motionReply = nullptr;
 }
 
-void turnFace(char face, bool clockwise, int turns) {
-  switch (face) {
-    case 'L':
-      turnLayer(leftArm, clockwise, turns);
-      break;
-    case 'D':
-      turnLayer(rightArm, clockwise, turns);
-      break;
-    case 'F':
-      rotateByArm('L', true);
-      turnLayer(rightArm, clockwise, turns);
-      rotateByArm('L', false);
-      break;
-    case 'B':
-      rotateByArm('R', true);
-      turnLayer(leftArm, clockwise, turns);
-      rotateByArm('R', false);
-      break;
-    case 'U':
-      rotateByArm('L', true);
-      rotateByArm('L', true);
-      turnLayer(rightArm, clockwise, turns);
-      rotateByArm('L', false);
-      rotateByArm('L', false);
-      break;
-    case 'R':
-      rotateByArm('R', true);
-      rotateByArm('R', true);
-      turnLayer(leftArm, clockwise, turns);
-      rotateByArm('R', false);
-      rotateByArm('R', false);
-      break;
-  }
+void beginMotion(const char* reply, char face) {
+  motionReply = reply;
+  motionCount = 0;
+  motionIndex = 0;
+  scanFace = face;
 }
 
 bool validMove(const String& move) {
@@ -204,7 +231,7 @@ bool validMove(const String& move) {
   return move.length() == 1 || move[1] == '\'' || move[1] == '2';
 }
 
-void executeMove(const String& move) {
+void executeMove(const String& move, bool restoreOrientation) {
   if (!validMove(move)) {
     Serial.println("ERR MOVE Invalid move");
     return;
@@ -212,39 +239,25 @@ void executeMove(const String& move) {
 
   const bool clockwise = move.length() == 1 || move[1] != '\'';
   const int turns = move.length() == 2 && move[1] == '2' ? 2 : 1;
-  turnFace(move[0], clockwise, turns);
+  const char face = move[0];
+  const char layerArm = face == 'L' || face == 'B' || face == 'R' ? 'L' : 'R';
+  const char orientationArm = layerArm == 'L' ? 'R' : 'L';
+  const int setupTurns = face == 'U' || face == 'R' ? 2 : (face == 'F' || face == 'B');
 
-  if (!stopRequested) {
-    Serial.println("OK MOVE");
+  beginMotion(restoreOrientation ? "MOVE" : "MOVE_LAST", '\0');
+  addMotion(orientationArm, true, true, setupTurns);
+  addMotion(layerArm, clockwise, false, turns);
+  if (restoreOrientation) {
+    addMotion(orientationArm, false, true, setupTurns);
   }
+  runMotion();
 }
 
 void advanceScan() {
-  if (scanIndex >= SCAN_STEP_COUNT) {
-    Serial.println("ERR SCAN_NEXT No steps left");
-    return;
-  }
-
-  const ScanStep& step = scanSteps[scanIndex++];
-  rotateByArm(step.arm, step.clockwise);
-  if (stopRequested) {
-    return;
-  }
-
-  if (step.face != '-') {
-    waitForSettling(CAMERA_SETTLE_MS, true);
-    if (stopRequested) {
-      return;
-    }
-  }
-
-  if (scanIndex == SCAN_STEP_COUNT) {
-    scanning = false;
-    scanIndex = 0;
-  }
-
-  Serial.print("OK SCAN_NEXT ");
-  Serial.println(step.face);
+  const ScanStep& step = scanSteps[scanIndex];
+  beginMotion("SCAN_NEXT", step.face);
+  addMotion(step.arm, step.clockwise, true, 1);
+  runMotion();
 }
 
 void recenterClaw(Arm& active, Arm& other) {
@@ -257,27 +270,41 @@ void recenterClaw(Arm& active, Arm& other) {
 }
 
 void stopAtCenter() {
-  scanning = false;
-  scanIndex = 0;
   stopRequested = false;
   centeringAfterStop = true;
   recenterClaw(leftArm, rightArm);
   recenterClaw(rightArm, leftArm);
-  setGrip(leftArm, true);
-  setGrip(rightArm, true);
+
+  if (shutdownRequested) {
+    setGrip(leftArm, false);
+    setGrip(rightArm, false);
+  } else {
+    setGrip(leftArm, true);
+    setGrip(rightArm, true);
+    if (shutdownRequested) {
+      setGrip(leftArm, false);
+      setGrip(rightArm, false);
+    }
+  }
+
+  if (abortRequested || shutdownRequested) {
+    scanning = false;
+    scanIndex = 0;
+    motionReply = nullptr;
+  }
   centeringAfterStop = false;
-  Serial.println("OK STOP");
+  Serial.println(shutdownRequested ? "OK SHUTDOWN" : abortRequested ? "OK ABORT" : "OK STOP");
+  abortRequested = false;
+  shutdownRequested = false;
 }
 
 void handleCommand(const String& command) {
   if (command == "PING") {
     Serial.println("OK PING");
-  } else if (command == "STOP") {
+  } else if (command == "STOP" || command == "ABORT" || command == "SHUTDOWN") {
     stopRequested = true;
-  } else if (command == "SCAN_NEXT" && scanning) {
-    advanceScan();
-  } else if (scanning) {
-    Serial.println("ERR STATE Scan in progress");
+    abortRequested = command == "ABORT";
+    shutdownRequested = command == "SHUTDOWN";
   } else if (command == "OPEN") {
     setGrip(leftArm, false);
     setGrip(rightArm, false);
@@ -288,13 +315,23 @@ void handleCommand(const String& command) {
   } else if (command == "CLOSE") {
     setGrip(leftArm, true);
     setGrip(rightArm, true);
-    if (!stopRequested) {
+    if (!abortRequested && !shutdownRequested) {
       Serial.println("OK CLOSE");
     }
   } else if (!bothClawsClosed()) {
     Serial.println("ERR GRIP Close both claws first");
+  } else if (command == "RESUME" && motionReply) {
+    runMotion();
+  } else if (motionReply) {
+    Serial.println("ERR STATE Use RESUME or ABORT");
+  } else if (command == "SCAN_NEXT" && scanning) {
+    advanceScan();
+  } else if (scanning) {
+    Serial.println("ERR STATE Scan in progress");
   } else if (command.startsWith("MOVE ")) {
-    executeMove(command.substring(5));
+    executeMove(command.substring(5), true);
+  } else if (command.startsWith("MOVE_LAST ")) {
+    executeMove(command.substring(10), false);
   } else if (command == "SCAN_START") {
     scanIndex = 0;
     scanning = true;

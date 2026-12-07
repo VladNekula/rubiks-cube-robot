@@ -1,10 +1,13 @@
 from collections import Counter
+
 import kociemba
+
 
 FACE_ORDER = "URFDLB"
 FACE_COLORS = dict(zip(FACE_ORDER, "WRGYOB"))
 COLOR_TO_FACE = {color: face for face, color in FACE_COLORS.items()}
 SOLVED = "".join(face * 9 for face in FACE_ORDER)
+
 
 def cube_to_string(cube):
     facelets = []
@@ -26,6 +29,7 @@ def cube_to_string(cube):
         raise ValueError("Должно быть ровно по девять клеток каждого цвета.")
 
     return "".join(facelets)
+
 
 def solve_cube(cube):
     facelets = cube_to_string(cube)

@@ -26,7 +26,7 @@ def detect_color(h, s, v):
         return "?"
     if s < 50:
         return "W" if v > 150 else "?"
-    if h < 10 or h >= 170:
+    if h < 8 or h >= 170:
         return "R"
     if h < 25:
         return "O"

@@ -4,6 +4,7 @@ import serial
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QPainter, QPixmap
 from PyQt5.QtWidgets import (
+    QApplication,
     QComboBox,
     QGridLayout,
     QHBoxLayout,
@@ -151,6 +152,7 @@ class MainWindow(QMainWindow):
         self.camera = None
         self.camera_available = False
         self.closing_camera = False
+        self.waiting_for_shutdown = False
         self.scan_id = 0
         self.online = False
         self.claws_closed = False
@@ -160,6 +162,9 @@ class MainWindow(QMainWindow):
         self.paused = False
         self.stopping = False
         self.stop_error = None
+        self.suspended_command = None
+        self.suspended_reply = None
+        self.scan_capture_face = None
 
         self.moves = []
         self.moves_done = 0
@@ -174,6 +179,9 @@ class MainWindow(QMainWindow):
         self.command_timer.timeout.connect(self.command_timed_out)
         self.preview_timer = QTimer(self)
         self.preview_timer.timeout.connect(self.update_preview)
+        self.shutdown_timer = QTimer(self)
+        self.shutdown_timer.setSingleShot(True)
+        self.shutdown_timer.timeout.connect(self.finish_shutdown)
         self.refresh_buttons()
         self.connect_robot()
         self.start_camera()
@@ -252,7 +260,7 @@ class MainWindow(QMainWindow):
         self.pause_combo.addItem("Каждые 2 хода", 2)
         self.pause_combo.addItem("Каждые 3 хода", 3)
         self.pause_combo.addItem("Без пауз", 0)
-        self.pause_combo.setCurrentIndex(self.pause_combo.findData(2))
+        self.pause_combo.setCurrentIndex(self.pause_combo.findData(1))
         pause_controls = QVBoxLayout()
         pause_controls.setSpacing(2)
         pause_controls.addWidget(self.pause_label)
@@ -291,7 +299,7 @@ class MainWindow(QMainWindow):
     def refresh_buttons(self):
         idle = self.online and self.job is None and self.pending is None
         on_hold = self.online and self.paused and not self.stopping and self.pending is None
-        can_adjust_claws = idle or (on_hold and self.job != "scan")
+        can_adjust_claws = idle or on_hold
         self.solve_button.setEnabled(idle)
         self.scramble_button.setEnabled(idle)
         self.scan_button.setEnabled(
@@ -300,7 +308,9 @@ class MainWindow(QMainWindow):
         self.open_button.setEnabled(can_adjust_claws and self.claws_closed)
         self.close_button.setEnabled(can_adjust_claws and not self.claws_closed)
         self.continue_button.setEnabled(on_hold and self.claws_closed)
-        self.stop_button.setEnabled(self.online and self.job is not None and not self.stopping)
+        self.stop_button.setEnabled(
+            self.online and self.job is not None and not self.stopping and not self.paused
+        )
 
     def connect_robot(self):
         try:
@@ -334,6 +344,10 @@ class MainWindow(QMainWindow):
         self.write_line(command)
 
     def handle_line(self, line):
+        if self.closing_camera:
+            if line == "OK SHUTDOWN":
+                self.finish_shutdown()
+            return
         print(f"ESP32: {line}")
 
         if line == "READY" and self.online:
@@ -347,8 +361,11 @@ class MainWindow(QMainWindow):
                 self.refresh_buttons()
             return
 
-        # Подтверждение предыдущей команды могло прийти до обработки STOP.
-        if self.stopping and line != "OK STOP":
+        fields = line.split()
+        if self.stopping and line != f"OK {self.pending}":
+            # Команда могла завершиться до того, как плата прочитала STOP.
+            if self.pending == "STOP" and fields[:2] == ["OK", self.suspended_command]:
+                self.suspended_reply = line
             return
 
         if line.startswith("ERR "):
@@ -360,7 +377,6 @@ class MainWindow(QMainWindow):
                 self.finish_job(f"Ошибка ESP32. {line}")
             return
 
-        fields = line.split()
         if len(fields) < 2 or fields[0] != "OK" or fields[1] != self.pending:
             return
 
@@ -382,22 +398,23 @@ class MainWindow(QMainWindow):
         elif command == "OPEN":
             self.claws_closed = False
             if self.paused:
-                self.status_label.setText("Поправьте кубик, закройте клешни и нажмите «Продолжить».")
+                self.status_label.setText("Сохраните положение кубика. Закройте клешни и нажмите «Продолжить».")
             else:
                 self.status_label.setText("Клешни открыты")
-        elif command == "MOVE":
+        elif command in ("MOVE", "MOVE_LAST"):
             self.move_finished()
         elif command == "SCAN_START":
-            self.send("SCAN_NEXT")
+            self.send_next_scan_step()
         elif command == "SCAN_NEXT":
             self.scan_step_finished(fields[2] if len(fields) == 3 else "")
         elif command == "STOP":
             self.claws_closed = True
-            message = self.stop_error or (
-                "Остановлено. Клешни в центре и закрыты. "
-                "Проверьте положение кубика перед запуском."
-            )
-            self.finish_job(message)
+            self.stopping = False
+            self.paused = True
+            self.show_pause()
+        elif command == "ABORT":
+            self.claws_closed = True
+            self.finish_job(self.stop_error or "Операция отменена.")
 
         self.refresh_buttons()
 
@@ -448,7 +465,9 @@ class MainWindow(QMainWindow):
         self.status_label.setText(
             f"{operation}. Ход {self.moves_done + 1} из {len(self.moves)} ({move})"
         )
-        self.send("MOVE " + move)
+        last_solve_move = self.job == "solve" and self.moves_done + 1 == len(self.moves)
+        command = "MOVE_LAST" if last_solve_move else "MOVE"
+        self.send(f"{command} {move}")
 
     def move_finished(self):
         self.moves_done += 1
@@ -467,9 +486,17 @@ class MainWindow(QMainWindow):
         return bool(every and completed < total and completed % every == 0)
 
     def show_pause(self):
+        if self.suspended_command and self.job != "scan":
+            self.status_label.setText(
+                f"Остановка на ходе {self.moves[self.moves_done]}. Нажмите «Продолжить»."
+            )
+            return
+
         if self.job == "scan":
+            next_face = SCAN_ORDER[len(self.scanned_faces)]
             self.status_label.setText(
                 f"Считано граней: {len(self.scanned_faces)} из {len(SCAN_ORDER)}. "
+                f"Следующая грань: {next_face}. "
                 "Проверьте кубик и нажмите «Продолжить»."
             )
             return
@@ -482,12 +509,41 @@ class MainWindow(QMainWindow):
 
     def resume_job(self):
         self.paused = False
-        if self.job == "scan":
-            self.status_label.setText("Сканирование продолжается…")
-            self.send("SCAN_NEXT")
+        if self.job != "scan":
+            self.timer.start(1000)
+
+        if self.suspended_command is not None:
+            self.pending = self.suspended_command
+            reply = self.suspended_reply
+            self.suspended_command = None
+            self.suspended_reply = None
+            self.command_timer.start(90000)
+            self.refresh_buttons()
+            if reply:
+                self.handle_line(reply)
+            else:
+                step = (f"поворот к грани {SCAN_ORDER[len(self.scanned_faces)]}"
+                        if self.job == "scan" else f"ход {self.moves[self.moves_done]}")
+                self.status_label.setText(f"Продолжается {step}…")
+                self.write_line("RESUME")
             return
 
-        self.timer.start(1000)
+        if self.job == "scan":
+            if self.scan_capture_face:
+                self.capture_scan_face(self.scan_capture_face)
+            elif len(self.scanned_faces) == 0:
+                if self.camera_available:
+                    self.close_claws()
+                else:
+                    self.status_label.setText("Подключение камеры…")
+                    self.command_timer.start(15000)
+                    if self.camera is None:
+                        self.start_camera()
+            else:
+                self.send_next_scan_step()
+            self.refresh_buttons()
+            return
+
         self.send_next_move()
 
     def start_camera(self):
@@ -516,11 +572,13 @@ class MainWindow(QMainWindow):
         if self.closing_camera:
             return
         self.camera_available = True
-        if self.job == "scan" and not self.stopping:
+        if self.job == "scan" and not self.stopping and not self.paused:
             self.close_claws()
         self.refresh_buttons()
 
     def camera_failed(self, error):
+        if self.closing_camera:
+            return
         was_available = self.camera_available
         self.camera_available = False
         self.preview_timer.stop()
@@ -544,16 +602,25 @@ class MainWindow(QMainWindow):
 
     def scan_step_finished(self, face):
         if face == "-":
-            self.send("SCAN_NEXT")
+            self.send_next_scan_step()
         elif len(self.scanned_faces) < len(SCAN_ORDER) and face == SCAN_ORDER[len(self.scanned_faces)]:
-            self.status_label.setText(f"Сканирование грани {face}…")
-            self.command_timer.start(15000)
-            if self.camera_available:
-                self.camera.capture(self.scan_id, face)
-            else:
-                self.request_stop(error="Камера недоступна.")
+            self.capture_scan_face(face)
         else:
             self.request_stop(error="Прошивка вернула неожиданный шаг сканирования.")
+
+    def send_next_scan_step(self):
+        face = SCAN_ORDER[len(self.scanned_faces)]
+        self.status_label.setText(f"Поворот к грани {face} для сканирования…")
+        self.send("SCAN_NEXT")
+
+    def capture_scan_face(self, face):
+        if not self.camera_available:
+            self.request_stop(error="Камера недоступна.")
+            return
+        self.scan_capture_face = face
+        self.status_label.setText(f"Сканирование грани {face}…")
+        self.command_timer.start(15000)
+        self.camera.capture(self.scan_id, face)
 
     def update_preview(self):
         image = self.camera.take_preview() if self.camera is not None else None
@@ -572,9 +639,11 @@ class MainWindow(QMainWindow):
                         "Проверьте развёртку перед запуском.")
 
     def face_read(self, scan_id, face, rows):
-        if self.job != "scan" or self.stopping or scan_id != self.scan_id:
+        if (self.closing_camera or self.job != "scan" or self.stopping or self.paused or
+                scan_id != self.scan_id or face != self.scan_capture_face):
             return
         self.command_timer.stop()
+        self.scan_capture_face = None
 
         self.scanned_faces[face] = rows
         if len(self.scanned_faces) == len(SCAN_ORDER):
@@ -584,7 +653,7 @@ class MainWindow(QMainWindow):
             self.show_pause()
             self.refresh_buttons()
         else:
-            self.send("SCAN_NEXT")
+            self.send_next_scan_step()
 
     def request_stop(self, checked=False, *, error=None):
         if self.stopping:
@@ -592,9 +661,12 @@ class MainWindow(QMainWindow):
 
         self.stopping = True
         self.stop_error = error
+        self.suspended_command = self.pending
+        self.suspended_reply = None
+        self.scan_id += 1
         self.timer.stop()
         self.status_label.setText("Остановка. Клешни возвращаются в центр и зажимают кубик…")
-        self.send("STOP")
+        self.send("ABORT" if error else "STOP")
 
     def finish_job(self, message):
         self.timer.stop()
@@ -604,6 +676,9 @@ class MainWindow(QMainWindow):
         self.paused = False
         self.stopping = False
         self.stop_error = None
+        self.suspended_command = None
+        self.suspended_reply = None
+        self.scan_capture_face = None
         self.status_label.setText(message)
         self.refresh_buttons()
 
@@ -615,21 +690,35 @@ class MainWindow(QMainWindow):
 
     def connection_failed(self, error):
         self.online = False
-        self.finish_job(f"{error} Проверьте робота и откройте приложение заново.")
+        if self.closing_camera:
+            self.finish_shutdown()
+        else:
+            self.finish_job(f"{error} Проверьте робота и откройте приложение заново.")
+
+    def finish_shutdown(self):
+        self.waiting_for_shutdown = False
+        self.shutdown_timer.stop()
+        if self.camera is None:
+            QTimer.singleShot(0, self.close)
 
     def closeEvent(self, event):
-        if self.online and (self.job is not None or self.pending is not None):
-            event.ignore()
-            if self.job is not None:
-                self.request_stop()
-            return
-
+        if not self.closing_camera:
+            self.closing_camera = True
+            self.hide()
+            self.timer.stop()
+            self.command_timer.stop()
+            self.preview_timer.stop()
+            if self.port is not None:
+                self.waiting_for_shutdown = True
+                self.shutdown_timer.start(5500)
+                self.write_line("SHUTDOWN")
         if self.camera is not None:
             event.ignore()
-            self.closing_camera = True
-            self.centralWidget().setEnabled(False)
-            self.preview_timer.stop()
             self.camera.requestInterruption()
+            return
+
+        if self.waiting_for_shutdown:
+            event.ignore()
             return
 
         if self.reader is not None:
@@ -638,3 +727,4 @@ class MainWindow(QMainWindow):
         if self.port is not None:
             self.port.close()
         event.accept()
+        QTimer.singleShot(0, QApplication.instance().quit)
